@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import re
 import sys
 import threading
 import time
@@ -15,6 +16,7 @@ from tkinter import messagebox, ttk
 
 STX, ETX, ETB = 0x02, 0x03, 0x17
 ENQ, ACK, NAK, EOT = b"\x05", b"\x06", b"\x15", b"\x04"
+FRAME_BOUNDARY = re.compile(rb"[\x02\x04\x05]")  # STX, EOT, ENQ
 BAUDRATES = (300, 600, 1200, 2400, 4800, 9600, 19200)
 
 
@@ -78,28 +80,15 @@ class ResultWriter:
     def __init__(self, folder: Path) -> None:
         self.folder = folder
         self.folder.mkdir(parents=True, exist_ok=True)
-        self.records: list[dict] = []
 
-    def add(self, raw: bytes) -> dict | None:
-        if not raw:
-            return None
-        record = parse_record(raw)
-        self.records.append(record)
-        logging.info("收到 %s 記錄", record["type"] or "未知")
-        if record["type"] != "L":
-            return None
-        message = {"received_at": now_iso(), "records": self.records}
-        self.records = []
-        # Query messages also end with L, but are not measurement results.
-        if not any(record["type"] == "R" for record in message["records"]):
-            return None
+    def save(self, records: list[dict]) -> None:
+        message = {"received_at": now_iso(), "records": records}
         with (self.folder / "results.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(message, ensure_ascii=False) + "\n")
         report = self.format_report(message)
         with (self.folder / "reports.txt").open("a", encoding="utf-8") as stream:
             stream.write(report + "\n\n")
         logging.info("已儲存完整檢驗報告")
-        return message
 
     @staticmethod
     def format_report(message: dict) -> str:
@@ -188,8 +177,10 @@ def receive_serial(port_name: str, baudrate: int, output_dir: Path, stop_event: 
         record_buffer = bytearray()
         message_records: list[dict] = []
         expected_frame = None
+        previous_frame = None
         receiving = False
         last_frame = False
+        pending_query = None
         while not stop_event.is_set():
             chunk = port.read(4096)
             if not chunk:
@@ -202,16 +193,21 @@ def receive_serial(port_name: str, baudrate: int, output_dir: Path, stop_event: 
                     receiving = True
                     last_frame = False
                     expected_frame = None
+                    previous_frame = None
+                    pending_query = None
                     record_buffer.clear()
                     message_records.clear()
                     port.write(ACK); log_raw(output_dir / "raw-traffic.log", "TX", ACK)
                     continue
                 if buffer[0] == EOT[0]:
                     del buffer[0]
+                    if not receiving:
+                        continue
                     receiving = False
-                    logging.info("訊息傳輸完成")
-                    if any(r["type"] == "Q" for r in message_records):
-                        query = next(r for r in message_records if r["type"] == "Q")
+                    query, pending_query = pending_query, None
+                    record_buffer.clear()
+                    message_records.clear()
+                    if query is not None:
                         send_query_response(port, query, output_dir / "raw-traffic.log", stop_event)
                     continue
                 if buffer[0] != STX:
@@ -219,26 +215,33 @@ def receive_serial(port_name: str, baudrate: int, output_dir: Path, stop_event: 
                     del buffer[0]
                     continue
                 frame_end = buffer.find(b"\r\n")
+                boundary = FRAME_BOUNDARY.search(buffer, 1, frame_end if frame_end >= 0 else len(buffer))
+                if boundary:
+                    # A new control byte can follow a frame cut off before its CR/LF.
+                    del buffer[:boundary.start()]
+                    continue
                 if frame_end < 0:
                     break
                 frame = bytes(buffer[:frame_end + 2]); del buffer[:frame_end + 2]
-                frame_no = frame[1:2]
+                if not receiving:
+                    continue
                 if not checksum_ok(frame):
                     logging.warning("訊框 checksum 錯誤，回覆 NAK")
                     port.write(NAK); log_raw(output_dir / "raw-traffic.log", "TX", NAK)
                     continue
-                if expected_frame is not None and frame_no not in (expected_frame, bytes([ord(str((int(expected_frame) - 48 - 1) % 8))])):
-                    logging.warning("訊框順序異常，回覆 NAK")
-                    port.write(NAK); log_raw(output_dir / "raw-traffic.log", "TX", NAK)
-                    continue
-                if expected_frame is not None and frame_no != expected_frame:
+                if frame == previous_frame:
                     # A retransmitted frame may follow a lost ACK. Acknowledge it
                     # again, but do not duplicate its records in the saved result.
                     port.write(ACK); log_raw(output_dir / "raw-traffic.log", "TX", ACK)
                     continue
-                expected_frame = bytes([ord(str((int(frame_no) - 48 + 1) % 8))])
-                content = frame[2:-5]
-                record_buffer.extend(content)
+                frame_no = frame[1] - ord("0")
+                if last_frame or not 0 <= frame_no < 8 or (expected_frame is not None and frame_no != expected_frame):
+                    logging.warning("訊框順序異常，回覆 NAK")
+                    port.write(NAK); log_raw(output_dir / "raw-traffic.log", "TX", NAK)
+                    continue
+                previous_frame = frame
+                expected_frame = (frame_no + 1) % 8
+                record_buffer.extend(frame[2:-5])
                 last_frame = frame[-5] == ETX
                 while True:
                     try:
@@ -249,12 +252,19 @@ def receive_serial(port_name: str, baudrate: int, output_dir: Path, stop_event: 
                     if raw:
                         parsed = parse_record(raw)
                         message_records.append(parsed)
-                        saved = writer.add(raw)
-                        if saved:
-                            logging.info("已接收完整結果：%s 筆結果", sum(r["type"] == "R" for r in saved["records"]))
+                        logging.info("收到 %s 記錄", parsed["type"] or "未知")
+                if last_frame:
+                    kinds = [record["type"] for record in message_records]
+                    if record_buffer or not kinds or kinds[0] != "H" or kinds[-1] != "L":
+                        logging.warning("結尾訊框未包含完整訊息")
+                    elif kinds == ["H", "Q", "L"]:
+                        pending_query = message_records[1]
+                    elif "R" in kinds:
+                        if kinds.count("O") == 1 and kinds.count("H") == kinds.count("L") == 1:
+                            writer.save(message_records)
+                        else:
+                            logging.warning("檢驗結果的檢體歸屬不明，未儲存報告")
                 port.write(ACK); log_raw(output_dir / "raw-traffic.log", "TX", ACK)
-                if last_frame and record_buffer:
-                    logging.warning("結尾訊框仍有未完成記錄")
         logging.info("已停止接收")
 
 
