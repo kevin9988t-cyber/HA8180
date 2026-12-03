@@ -18,10 +18,58 @@ STX, ETX, ETB = 0x02, 0x03, 0x17
 ENQ, ACK, NAK, EOT = b"\x05", b"\x06", b"\x15", b"\x04"
 FRAME_BOUNDARY = re.compile(rb"[\x02\x04\x05]")  # STX, EOT, ENQ
 BAUDRATES = (300, 600, 1200, 2400, 4800, 9600, 19200)
+REPORT_DIR = Path("04_資料") / "received"
 
 
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def report_directories(app_path: Path) -> tuple[Path, Path]:
+    project_dir = app_path.resolve().parent.parent
+    return project_dir / REPORT_DIR, project_dir.parent / REPORT_DIR
+
+
+def report_timestamp(message: dict) -> float:
+    try:
+        return datetime.fromisoformat(message.get("received_at", "")).timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return float("-inf")
+
+
+def load_report_history(current: Path, legacy: Path) -> tuple[list[tuple[str, dict]], list[str]]:
+    messages = []
+    errors = []
+    seen_paths = set()
+    for source, directory in (("legacy", legacy), ("current", current)):
+        path = directory / "results.jsonl"
+        try:
+            resolved_path = path.resolve()
+            if resolved_path in seen_paths:
+                continue
+            with path.open("rb") as stream:
+                seen_paths.add(resolved_path)
+                for line_number, line in enumerate(stream):
+                    try:
+                        message = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(message, dict) or not isinstance(message.get("received_at"), str):
+                        continue
+                    records = message.get("records")
+                    if not isinstance(records, list) or any(
+                        not isinstance(record, dict) or not isinstance(record.get("type"), str)
+                        for record in records
+                    ):
+                        continue
+                    messages.append((f"{source}:{line_number}", message))
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError) as exc:
+            errors.append(f"讀取檢體報告失敗（{path}）：{exc}")
+    messages.reverse()
+    messages.sort(key=lambda entry: report_timestamp(entry[1]), reverse=True)
+    return messages, errors
 
 
 def log_raw(path: Path, direction: str, data: bytes) -> None:
@@ -83,8 +131,13 @@ class ResultWriter:
 
     def save(self, records: list[dict]) -> None:
         message = {"received_at": now_iso(), "records": records}
-        with (self.folder / "results.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(message, ensure_ascii=False) + "\n")
+        line = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+        with (self.folder / "results.jsonl").open("a+b") as stream:
+            if stream.tell():
+                stream.seek(-1, 2)
+                if stream.read(1) != b"\n":
+                    line = b"\n" + line
+            stream.write(line)
         report = self.format_report(message)
         with (self.folder / "reports.txt").open("a", encoding="utf-8") as stream:
             stream.write(report + "\n\n")
@@ -285,9 +338,8 @@ class ReceiverApp:
         self.stop_event = threading.Event(); self.worker = None
         self.port = tk.StringVar(value="COM3"); self.baudrate = tk.StringVar(value="9600")
         self.status = tk.StringVar(value="尚未連線")
-        app_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-        project_dir = app_dir.parent if getattr(sys, "frozen", False) else app_dir.parent.parent
-        self.output_dir = project_dir / "04_資料" / "received"
+        app_path = Path(sys.executable if getattr(sys, "frozen", False) else __file__)
+        self.output_dir, self.legacy_output_dir = report_directories(app_path)
         style = ttk.Style(); style.theme_use("clam")
         style.configure("TFrame", background="#f4f7fb"); style.configure("Card.TFrame", background="white")
         style.configure("TLabel", background="white", foreground="#26354a", font=("Microsoft JhengHei UI", 10))
@@ -394,23 +446,13 @@ class ReceiverApp:
         self.root.after(150, self.poll)
 
     def refresh_reports(self) -> None:
-        path = self.output_dir / "results.jsonl"
         previous = self.report_table.selection()[0] if self.report_table.selection() else None
+        messages, errors = load_report_history(self.output_dir, self.legacy_output_dir)
+        for error in errors:
+            logging.warning("%s", error)
         self.report_table.delete(*self.report_table.get_children())
         self.report_messages.clear()
-        messages = []
-        if path.is_file():
-            try:
-                for line in path.read_text(encoding="utf-8").splitlines():
-                    try:
-                        messages.append(json.loads(line))
-                    except (ValueError, TypeError):
-                        continue
-            except OSError as exc:
-                self.set_detail(f"讀取檢體報告失敗：{exc}")
-                return
-        for index, message in reversed(list(enumerate(messages))):
-            iid = str(index)
+        for index, (iid, message) in enumerate(messages):
             records = message.get("records", [])
             order = next((record for record in records if record.get("type") == "O"), {})
             sample_id = str(order.get("sample_id", "")).split("^")[0].rstrip("-").strip() or "未提供"
@@ -437,7 +479,7 @@ class ReceiverApp:
             def cell(item: str) -> str:
                 return " / ".join(values[item]) if values[item] else "—"
             row = (sample_id, received, cell("ValueHbA1c"), cell("ValueIFCC"), cell("ValueHbF"), cell("AreaTotal"), "、".join(flags) or "—")
-            self.report_table.insert("", "end", iid=iid, values=row, tags=("alternate",) if len(self.report_table.get_children()) % 2 else ())
+            self.report_table.insert("", "end", iid=iid, values=row, tags=("alternate",) if index % 2 else ())
             self.report_messages[iid] = message
         if previous in self.report_messages:
             self.report_table.selection_set(previous)
@@ -447,7 +489,7 @@ class ReceiverApp:
             self.report_table.selection_set(first)
             self.report_table.focus(first)
         else:
-            self.set_detail("尚無檢體報告。\n完成接收後，報告會顯示在這裡。")
+            self.set_detail("\n".join(errors) if errors else "尚無檢體報告。\n完成接收後，報告會顯示在這裡。")
 
     def set_detail(self, content: str) -> None:
         self.detail.configure(state="normal")
