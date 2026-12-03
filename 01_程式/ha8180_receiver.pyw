@@ -18,6 +18,7 @@ STX, ETX, ETB = 0x02, 0x03, 0x17
 ENQ, ACK, NAK, EOT = b"\x05", b"\x06", b"\x15", b"\x04"
 FRAME_BOUNDARY = re.compile(rb"[\x02\x04\x05]")  # STX, EOT, ENQ
 BAUDRATES = (300, 600, 1200, 2400, 4800, 9600, 19200)
+QUERY_FRAME_ATTEMPTS = 6
 REPORT_DIR = Path("04_資料") / "received"
 
 
@@ -167,9 +168,11 @@ class ResultWriter:
         return "\n".join(lines)
 
 
-def read_ack(port, timeout: float = 15.0) -> bytes:
+def read_ack(port, stop_event: threading.Event, timeout: float = 15.0) -> bytes | None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if stop_event.is_set():
+            return None
         byte = port.read(1)
         if byte in (ACK, NAK, ENQ, EOT):
             return byte
@@ -196,24 +199,44 @@ def send_query_response(port, query: dict, logger_path: Path, stop_event: thread
         b"L|1|N",
     ]
     frames = frame_records(records)
+    if stop_event.is_set():
+        return
     logging.info("查詢檢體 %s；回覆 HbA1c 檢驗要求", barcode)
-    for frame in frames:
-        if stop_event.is_set():
+    port.write(ENQ); log_raw(logger_path, "TX", ENQ)
+    end_response = True
+    try:
+        answer = read_ack(port, stop_event)
+        if answer is None:
             return
-        port.write(ENQ); log_raw(logger_path, "TX", ENQ)
-        answer = read_ack(port)
         log_raw(logger_path, "RX", answer)
         if answer != ACK:
+            end_response = False
             logging.warning("儀器未接受回覆階段（%s）", answer.hex())
             return
-        break
-    for frame in frames:
-        port.write(frame); log_raw(logger_path, "TX", frame)
-        answer = read_ack(port)
-        log_raw(logger_path, "RX", answer)
-        if answer != ACK:
-            raise RuntimeError(f"儀器未確認回覆資料，收到 {answer.hex()}。")
-    port.write(EOT); log_raw(logger_path, "TX", EOT)
+        for frame in frames:
+            for attempt in range(1, QUERY_FRAME_ATTEMPTS + 1):
+                if stop_event.is_set():
+                    return
+                port.write(frame); log_raw(logger_path, "TX", frame)
+                answer = read_ack(port, stop_event)
+                if answer is None:
+                    return
+                log_raw(logger_path, "RX", answer)
+                if answer == ACK:
+                    break
+                if answer != NAK:
+                    logging.warning("儀器中止查詢回覆（%s）", answer.hex())
+                    return
+                logging.warning("儀器回覆 NAK，訊框 %s 第 %d 次傳送未確認", chr(frame[1]), attempt)
+            else:
+                logging.warning("查詢回覆訊框 %s 達到傳送上限，結束本次回覆", chr(frame[1]))
+                return
+    except TimeoutError as exc:
+        logging.warning("查詢回覆逾時：%s", exc)
+        return
+    finally:
+        if end_response:
+            port.write(EOT); log_raw(logger_path, "TX", EOT)
     logging.info("已完成檢驗要求回覆")
 
 
