@@ -159,3 +159,38 @@ class ReceiveSerialTests(unittest.TestCase):
         self.assertEqual(writes.count(receiver.ENQ), 1)
         self.assertEqual(writes[-1], receiver.EOT)
         self.assertIn(b"|SYNTH-Q", writes[response_at + 3])
+
+    def test_query_frame_nak_retries_the_same_frame(self):
+        query = receiver.frame_records([b"H|$^&", b"Q|1|SYNTH-Q", b"L|1|N"])
+        results, _, writes = self.receive([
+            receiver.ENQ, *query, receiver.EOT,
+            receiver.ACK, receiver.NAK, *([receiver.ACK] * 4),
+        ])
+        response = writes[len(query) + 1:]
+        self.assertEqual(results, [])
+        self.assertEqual(response[0], receiver.ENQ)
+        self.assertEqual(response[1], response[2])
+        self.assertEqual([frame[1:2] for frame in response[1:-1]], [b"1", b"1", b"2", b"3", b"4"])
+        self.assertEqual(response[-1], receiver.EOT)
+
+    def test_query_retry_limit_ends_reply_and_keeps_receiving(self):
+        query = receiver.frame_records([b"H|$^&", b"Q|1|SYNTH-Q", b"L|1|N"])
+        measurement = result_frames(b"SYNTH-A", b"5.1")
+        results, _, writes = self.receive([
+            receiver.ENQ, *query, receiver.EOT,
+            receiver.ACK, *([receiver.NAK] * receiver.QUERY_FRAME_ATTEMPTS),
+            receiver.ENQ, *measurement, receiver.EOT,
+        ])
+        response = writes[len(query) + 1:-(len(measurement) + 1)]
+        self.assertEqual(response[0], receiver.ENQ)
+        self.assertEqual(response[1:-1], [response[1]] * receiver.QUERY_FRAME_ATTEMPTS)
+        self.assertEqual(response[-1], receiver.EOT)
+        self.assertEqual(len(results), 1)
+        self.assertEqual([r["sample_id"] for r in results[0]["records"] if r["type"] == "O"], ["SYNTH-A"])
+
+    def test_query_timeout_ends_reply(self):
+        query = receiver.frame_records([b"H|$^&", b"Q|1|SYNTH-Q", b"L|1|N"])
+        with patch.object(receiver, "read_ack", side_effect=[receiver.ACK, TimeoutError("synthetic timeout")]):
+            results, _, writes = self.receive([receiver.ENQ, *query, receiver.EOT])
+        self.assertEqual(results, [])
+        self.assertEqual(writes[-1], receiver.EOT)
