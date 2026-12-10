@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import sys
 import threading
@@ -277,7 +278,7 @@ class ReceiverApp:
         self.status = tk.StringVar(value="尚未連線")
         app_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
         project_dir = app_dir.parent if getattr(sys, "frozen", False) else app_dir.parent.parent
-        self.output_dir = project_dir / "04_資料" / "received"
+        self.output_dir = Path(os.environ.get("LAB_RECEIVER_DATA_DIR", str(project_dir / "04_資料" / "received")))
         style = ttk.Style(); style.theme_use("clam")
         style.configure("TFrame", background="#f4f7fb"); style.configure("Card.TFrame", background="white")
         style.configure("TLabel", background="white", foreground="#26354a", font=("Microsoft JhengHei UI", 10))
@@ -294,8 +295,8 @@ class ReceiverApp:
         book = ttk.Notebook(outer); book.pack(fill="both", expand=True)
         report_page = ttk.Frame(book, style="TFrame", padding=14); log_page = ttk.Frame(book, style="TFrame", padding=14)
         book.add(report_page, text="檢體報告"); book.add(log_page, text="連線紀錄")
-        report_page.columnconfigure(0, weight=1); report_page.rowconfigure(1, weight=3); report_page.rowconfigure(3, weight=2)
-        ttk.Label(report_page, text="每列一個檢體；選取檢體可查看完整報告。", style="TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        report_page.columnconfigure(0, weight=1); report_page.rowconfigure(1, weight=1)
+        ttk.Label(report_page, text="檢體報告欄位", style="TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
         table_frame = ttk.Frame(report_page, style="Card.TFrame", padding=1)
         table_frame.grid(row=1, column=0, sticky="nsew", pady=(0, 12))
         table_frame.columnconfigure(0, weight=1); table_frame.rowconfigure(0, weight=1)
@@ -313,15 +314,6 @@ class ReceiverApp:
         table_x = ttk.Scrollbar(report_page, orient="horizontal", command=self.report_table.xview)
         table_x.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         self.report_table.configure(yscrollcommand=table_y.set, xscrollcommand=table_x.set)
-        ttk.Label(report_page, text="完整報告", style="TLabel").grid(row=3, column=0, sticky="nw", pady=(0, 5))
-        self.detail = tk.Text(report_page, wrap="word", bg="white", fg="#26354a", relief="flat", padx=12, pady=10, font=("Microsoft JhengHei UI", 10), state="disabled")
-        self.detail.grid(row=4, column=0, sticky="nsew")
-        report_page.rowconfigure(4, weight=2)
-        detail_scroll = ttk.Scrollbar(report_page, orient="vertical", command=self.detail.yview)
-        detail_scroll.grid(row=4, column=1, sticky="ns")
-        self.detail.configure(yscrollcommand=detail_scroll.set)
-        self.report_messages: dict[str, dict] = {}
-        self.report_table.bind("<<TreeviewSelect>>", self.show_selected_report)
         self.log = tk.Text(log_page, wrap="word", bg="white", fg="#35445b", relief="flat", padx=12, pady=10, font=("Microsoft JhengHei UI", 10))
         self.log.pack(fill="both", expand=True)
         handler = QueueHandler(self.events); handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)s  %(message)s", "%H:%M:%S"))
@@ -387,7 +379,6 @@ class ReceiverApp:
         path = self.output_dir / "results.jsonl"
         previous = self.report_table.selection()[0] if self.report_table.selection() else None
         self.report_table.delete(*self.report_table.get_children())
-        self.report_messages.clear()
         messages = []
         if path.is_file():
             try:
@@ -397,7 +388,7 @@ class ReceiverApp:
                     except (ValueError, TypeError):
                         continue
             except OSError as exc:
-                self.set_detail(f"讀取檢體報告失敗：{exc}")
+                logging.warning("讀取檢體報告失敗：%s", exc)
                 return
         for index, message in reversed(list(enumerate(messages))):
             iid = str(index)
@@ -428,30 +419,14 @@ class ReceiverApp:
                 return " / ".join(values[item]) if values[item] else "—"
             row = (sample_id, received, cell("ValueHbA1c"), cell("ValueIFCC"), cell("ValueHbF"), cell("AreaTotal"), "、".join(flags) or "—")
             self.report_table.insert("", "end", iid=iid, values=row, tags=("alternate",) if len(self.report_table.get_children()) % 2 else ())
-            self.report_messages[iid] = message
-        if previous in self.report_messages:
+        current_ids = set(self.report_table.get_children())
+        if previous in current_ids:
             self.report_table.selection_set(previous)
             self.report_table.focus(previous)
         elif self.report_table.get_children():
             first = self.report_table.get_children()[0]
             self.report_table.selection_set(first)
             self.report_table.focus(first)
-        else:
-            self.set_detail("尚無檢體報告。\n完成接收後，報告會顯示在這裡。")
-
-    def set_detail(self, content: str) -> None:
-        self.detail.configure(state="normal")
-        self.detail.delete("1.0", "end")
-        self.detail.insert("1.0", content)
-        self.detail.configure(state="disabled")
-
-    def show_selected_report(self, _event=None) -> None:
-        selection = self.report_table.selection()
-        if not selection:
-            return
-        message = self.report_messages.get(selection[0])
-        if message:
-            self.set_detail(ResultWriter.format_report(message))
 
     def close(self) -> None:
         self.stop_event.set(); self.root.destroy()
