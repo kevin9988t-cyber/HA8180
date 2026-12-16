@@ -1,7 +1,7 @@
 """Read-only specimen browser. Never join independent transmissions by barcode."""
 import json
 import tkinter as tk
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from tkinter import ttk, font as tkfont
 
 
@@ -26,6 +26,24 @@ class Report:
     received: str
     note: str = ""
     items: list = field(default_factory=list)
+
+
+HA_FIELDS = {
+    "ValueHbA1c": "HbA1c", "ValueIFCC": "IFCC", "ValueHbF": "HbF",
+    "AreaTotal": "AreaTotal", "PeakHbA1ab": "PeakHbA1ab", "PeakHbF": "PeakHbF",
+    "PeakLA1c": "PeakLA1c", "PeakSA1c": "PeakSA1c", "PeakA0": "PeakA0",
+}
+
+
+def ha_display(report):
+    """Project a report into display order without changing received records."""
+    items = [replace(row, name=label) for key, label in HA_FIELDS.items()
+             for row in report.items if row.name == key]
+    hidden = sum(row.marked for row in report.items if row.name not in HA_FIELDS)
+    note = report.note
+    if hidden:
+        note = f"{note}　另有 {hidden} 筆未列出的異常旗標，請核對儀器".strip()
+    return replace(report, items=items, note=note)
 
 
 def components(value):
@@ -149,7 +167,7 @@ class ReportView(ttk.Frame):
         self.query = tk.StringVar(self)
         self.date = tk.StringVar(self, "全部日期")
         self.only = tk.BooleanVar(self)
-        self.priority = tk.BooleanVar(self, True)
+        self.priority = tk.BooleanVar(self, kind != "ha")
         self.regular, self.bold, self.small, self.heavy = [
             tkfont.Font(self, family=FONT, size=size, weight=weight)
             for size, weight in ((11, "normal"), (11, "bold"), (10, "normal"), (10, "bold"))]
@@ -266,6 +284,8 @@ class ReportView(ttk.Frame):
             self.warning.configure(text=f"  略過 {skipped} 筆格式錯誤")
 
     def replace(self, reports):
+        if self.kind == "ha":
+            reports = [ha_display(report) for report in reports]
         self.reports = reports
         self.warning.pack_forget()
         dates = sorted({r.received[:10] for r in reports if r.received}, reverse=True)
@@ -313,7 +333,10 @@ class ReportView(ttk.Frame):
                 c.create_rectangle(0, y, 4, y+h, fill="#146ab6", outline="")
             count = sum(x.marked for x in r.items)
             error = r.note.startswith("儀器錯誤")
-            tag = "錯誤碼" if error else f"旗標 {count}" if count else f"{len(r.items)} 項"
+            if "未列出的異常旗標" in r.note:
+                error, tag = True, "需核對"
+            else:
+                tag = "錯誤碼" if error else f"旗標 {count}" if count else f"{len(r.items)} 項"
             x = w-self.heavy.measure(tag)-35
             badge(c, x, y+h*.33, tag, RED if count or error else MUTED,
                   "#ffe5e7" if count or error else "#eef3f7", self.heavy)
@@ -345,7 +368,7 @@ class ReportView(ttk.Frame):
             self.summary.configure(text=summary, fg=RED if count else TEAL,
                                    bg="#ffe9eb" if count else "#e1f5ee")
             desc = "　".join(x for x in (report.received[:19].replace("T", " "), report.note) if x)
-            self.note.configure(text=desc, fg=RED if report.note.startswith("儀器錯誤") else MUTED)
+            self.note.configure(text=desc, fg=RED if (report.note.startswith("儀器錯誤") or "未列出的異常旗標" in report.note) else MUTED)
         self.gridbody.yview_moveto(0)
         self.xview("moveto", 0)
         self.paint_rows()
