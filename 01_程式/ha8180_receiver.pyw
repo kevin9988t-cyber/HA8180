@@ -11,6 +11,7 @@ import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
+from report_view import ReportView
 from tkinter import messagebox, ttk
 
 
@@ -296,24 +297,8 @@ class ReceiverApp:
         report_page = ttk.Frame(book, style="TFrame", padding=14); log_page = ttk.Frame(book, style="TFrame", padding=14)
         book.add(report_page, text="檢體報告"); book.add(log_page, text="連線紀錄")
         report_page.columnconfigure(0, weight=1); report_page.rowconfigure(1, weight=1)
-        ttk.Label(report_page, text="檢體報告欄位", style="TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
-        table_frame = ttk.Frame(report_page, style="Card.TFrame", padding=1)
-        table_frame.grid(row=1, column=0, sticky="nsew", pady=(0, 12))
-        table_frame.columnconfigure(0, weight=1); table_frame.rowconfigure(0, weight=1)
-        columns = ("sample", "received", "hba1c", "ifcc", "hbf", "area", "flags")
-        headings = {"sample": "檢體條碼號", "received": "接收時間", "hba1c": "HbA1c (%)", "ifcc": "IFCC (mmol/mol)", "hbf": "HbF (%)", "area": "總面積", "flags": "異常旗標"}
-        widths = {"sample": 145, "received": 145, "hba1c": 100, "ifcc": 125, "hbf": 100, "area": 110, "flags": 150}
-        self.report_table = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
-        for column in columns:
-            self.report_table.heading(column, text=headings[column])
-            self.report_table.column(column, width=widths[column], minwidth=82, anchor="w", stretch=column in ("sample", "flags"))
-        self.report_table.grid(row=0, column=0, sticky="nsew")
-        self.report_table.tag_configure("alternate", background="#f7f9fc")
-        table_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.report_table.yview)
-        table_y.grid(row=0, column=1, sticky="ns")
-        table_x = ttk.Scrollbar(report_page, orient="horizontal", command=self.report_table.xview)
-        table_x.grid(row=2, column=0, sticky="ew", pady=(0, 8))
-        self.report_table.configure(yscrollcommand=table_y.set, xscrollcommand=table_x.set)
+        self.browser = ReportView(report_page, "ha")
+        self.browser.grid(row=1, column=0, sticky="nsew")
         self.log = tk.Text(log_page, wrap="word", bg="white", fg="#35445b", relief="flat", padx=12, pady=10, font=("Microsoft JhengHei UI", 10))
         self.log.pack(fill="both", expand=True)
         handler = QueueHandler(self.events); handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)s  %(message)s", "%H:%M:%S"))
@@ -377,56 +362,7 @@ class ReceiverApp:
 
     def refresh_reports(self) -> None:
         path = self.output_dir / "results.jsonl"
-        previous = self.report_table.selection()[0] if self.report_table.selection() else None
-        self.report_table.delete(*self.report_table.get_children())
-        messages = []
-        if path.is_file():
-            try:
-                for line in path.read_text(encoding="utf-8").splitlines():
-                    try:
-                        messages.append(json.loads(line))
-                    except (ValueError, TypeError):
-                        continue
-            except OSError as exc:
-                logging.warning("讀取檢體報告失敗：%s", exc)
-                return
-        for index, message in reversed(list(enumerate(messages))):
-            iid = str(index)
-            records = message.get("records", [])
-            order = next((record for record in records if record.get("type") == "O"), {})
-            sample_id = str(order.get("sample_id", "")).split("^")[0].rstrip("-").strip() or "未提供"
-            received = str(message.get("received_at", "")).replace("T", " ")[:19]
-            values = {"ValueHbA1c": [], "ValueIFCC": [], "ValueHbF": [], "AreaTotal": []}
-            flags = []
-            for result in records:
-                if result.get("type") != "R":
-                    continue
-                item = str(result.get("item", "")).split("^")[-1].strip()
-                if item in values:
-                    value = " / ".join(part.strip() for part in str(result.get("value", "")).split("^") if part.strip())
-                    values[item].append(value or "—")
-                flag = str(result.get("flag", "")).strip()
-                if flag and flag not in flags:
-                    flags.append(flag)
-            error_data = str(order.get("additional_comment", "")).split("^")[0].strip()
-            try:
-                if error_data and int(error_data, 16) != 0:
-                    flags.append(f"儀器錯誤 {error_data}")
-            except ValueError:
-                if error_data:
-                    flags.append(f"儀器資訊 {error_data}")
-            def cell(item: str) -> str:
-                return " / ".join(values[item]) if values[item] else "—"
-            row = (sample_id, received, cell("ValueHbA1c"), cell("ValueIFCC"), cell("ValueHbF"), cell("AreaTotal"), "、".join(flags) or "—")
-            self.report_table.insert("", "end", iid=iid, values=row, tags=("alternate",) if len(self.report_table.get_children()) % 2 else ())
-        current_ids = set(self.report_table.get_children())
-        if previous in current_ids:
-            self.report_table.selection_set(previous)
-            self.report_table.focus(previous)
-        elif self.report_table.get_children():
-            first = self.report_table.get_children()[0]
-            self.report_table.selection_set(first)
-            self.report_table.focus(first)
+        self.browser.load(path)
 
     def close(self) -> None:
         self.stop_event.set(); self.root.destroy()
