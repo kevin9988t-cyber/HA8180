@@ -13,6 +13,8 @@ class Result:
     unit: str = ""
     flag: str = ""
     status: str = ""
+    peak_time: str = ""
+    peak_area: str = ""
 
     @property
     def marked(self):
@@ -30,15 +32,22 @@ class Report:
 
 HA_FIELDS = {
     "ValueHbA1c": "HbA1c", "ValueIFCC": "IFCC", "ValueHbF": "HbF",
-    "AreaTotal": "AreaTotal", "PeakHbA1ab": "PeakHbA1ab", "PeakHbF": "PeakHbF",
-    "PeakLA1c": "PeakLA1c", "PeakSA1c": "PeakSA1c", "PeakA0": "PeakA0",
+    "AreaTotal": "AreaTotal", "PeakHbA1ab": "HbA1ab", "PeakHbF": "HbF",
+    "PeakLA1c": "LA1c", "PeakSA1c": "SA1c", "PeakA0": "A0",
 }
 
 
 def ha_display(report):
     """Project a report into display order without changing received records."""
-    items = [replace(row, name=label) for key, label in HA_FIELDS.items()
-             for row in report.items if row.name == key]
+    items = []
+    for key, label in HA_FIELDS.items():
+        for row in report.items:
+            if row.name != key:
+                continue
+            if key.startswith("Peak"):
+                items.append(replace(row, name=label, value="", unit=""))
+            else:
+                items.append(replace(row, name=label))
     hidden = sum(row.marked for row in report.items if row.name not in HA_FIELDS)
     note = report.note
     if hidden:
@@ -94,9 +103,14 @@ def decode(message, kind, seq):
                     report = Report((*key, i), "", stamp)
                 parts = [x.strip() for x in record.get("item", "").split("^") if x.strip()]
                 name = parts[-1] if parts else ""
+                # Preserve empty ASTM components so a ratio never shifts into Area.
+                peak_time = peak_area = ""
+                if kind == "ha" and name.startswith("Peak"):
+                    fields = str(record.get("value") or "").split("^")
+                    peak_time, peak_area = (x.strip() for x in (fields + ["", ""])[:2])
                 report.items.append(Result(" / ".join(parts[:-1]), name,
                                            components(record.get("value")), components(record.get("unit")),
-                                           record.get("flag"), record.get("status")))
+                                           record.get("flag"), record.get("status"), peak_time, peak_area))
         if report is not None:
             yield report
 
@@ -382,10 +396,16 @@ class ReportView(ttk.Frame):
                  for v in (x.code, x.name, x.value, x.unit, x.flag, x.status)] for x in self.rows]
         indices = [i for i in range(6) if i in (1, 2) or any(row[i] != "—" for row in data)
                    or (i in (3, 4) and self.kind != "mini")]
-        widths = [max([self.heavy.measure(headings[i])+30, [76, 130, 120, 80, 72, 110][i]]
+        if self.kind == "ha":
+            headings.extend(["Time", "Area"])
+            for row, result in zip(data, self.rows):
+                row.extend([result.peak_time or "—", result.peak_area or "—"])
+            after_unit = indices.index(3) + 1
+            indices[after_unit:after_unit] = [6, 7]
+        widths = [max([self.heavy.measure(headings[i])+30, [76, 130, 120, 80, 72, 110, 76, 86][i]]
                       + [self.bold.measure(row[i])+44 for row in data]) for i in indices]
         spare = max(0, c.winfo_width()-sum(widths))
-        weights = [[1, 4, 3, 1, 1, 2][i] for i in indices]
+        weights = [[1, 4, 3, 1, 1, 2, 2, 2][i] for i in indices]
         widths = [w+int(spare*k/sum(weights)) for w, k in zip(widths, weights)]
         widths[-1] += max(0, c.winfo_width()-sum(widths))
         w, h = sum(widths), self.rh
@@ -410,12 +430,13 @@ class ReportView(ttk.Frame):
             for i, width in zip(indices, widths):
                 bg = WHITE if j%2 == 0 else "#f7fafc"
                 color = MUTED if i in (0, 3, 5) else INK
-                if i == 2:
+                highlight = i in (2, 6, 7) and (self.kind != "ha" or row[i] != "—")
+                if highlight:
                     bg, color = ("#fff0f1", RED) if marked else ("#eaf5ff", "#0a5189")
                 c.create_rectangle(x, y, x+width, y+h, fill=bg, outline=LINE)
                 if i == 4 and marked:
                     badge(c, x+15, y+h/2, row[i], RED, "#ffe1e4", self.heavy)
                 else:
                     c.create_text(x+14, y+h/2, anchor="w", text=row[i], fill=color,
-                                  font=self.bold if i == 2 else self.regular)
+                                  font=self.bold if highlight else self.regular)
                 x += width
