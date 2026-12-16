@@ -11,7 +11,7 @@ import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from report_view import ReportView
+from report_view import header, ReportView
 from tkinter import messagebox, ttk
 
 
@@ -286,15 +286,14 @@ class ReceiverApp:
         style.configure("Title.TLabel", background="#f4f7fb", foreground="#172b4d", font=("Microsoft JhengHei UI", 16, "bold"))
         style.configure("Accent.TButton", background="#176b54", foreground="white", font=("Microsoft JhengHei UI", 10), padding=8)
         outer = ttk.Frame(root, padding=20); outer.pack(fill="both", expand=True)
-        toolbar = ttk.Frame(outer); toolbar.pack(fill="x", pady=(0, 14))
-        ttk.Label(toolbar, text="HA-8180V 連線程式", style="Title.TLabel").pack(side="left")
+        toolbar = header(outer, "HA-8180V")
         ttk.Button(toolbar, text="開始接收", style="Accent.TButton", command=self.start).pack(side="right", padx=4)
         ttk.Button(toolbar, text="停止", command=self.stop).pack(side="right", padx=4)
         ttk.Button(toolbar, text="連線設定", command=self.settings).pack(side="right", padx=4)
-        status = ttk.Frame(outer, style="Card.TFrame", padding=14); status.pack(fill="x", pady=(0, 14))
+        status = ttk.Frame(outer, style="Card.TFrame", padding=(18, 8)); status.pack(fill="x")
         ttk.Label(status, text="連線狀態").pack(side="left"); ttk.Label(status, textvariable=self.status).pack(side="left", padx=10)
         book = ttk.Notebook(outer); book.pack(fill="both", expand=True)
-        report_page = ttk.Frame(book, style="TFrame", padding=14); log_page = ttk.Frame(book, style="TFrame", padding=14)
+        report_page = ttk.Frame(book, style="TFrame", padding=0); log_page = ttk.Frame(book, style="TFrame", padding=14)
         book.add(report_page, text="檢體報告"); book.add(log_page, text="連線紀錄")
         report_page.columnconfigure(0, weight=1); report_page.rowconfigure(1, weight=1)
         self.browser = ReportView(report_page, "ha")
